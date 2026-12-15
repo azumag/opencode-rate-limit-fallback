@@ -161,6 +161,26 @@ export default {
     const resumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const streaks = new Map<string, Streak>();
 
+    // Cancellation. Handlers await the host (session.get, switchModel) and
+    // resume later, so clearing the timers that exist when the user stops a
+    // turn is not enough: a handler suspended at that moment would switch
+    // models and schedule a new resume when it continues (#43). Each session
+    // therefore has an epoch object, replaced when its pending work must stop
+    // (a real prompt, an interruption, deletion), and every handler records
+    // the epoch before its first await and drops its follow-up work once the
+    // epoch or `disposed` changed. Host calls already made cannot be recalled.
+    const epochs = new Map<string, object>();
+    let disposed = false;
+    const epochOf = (sessionID: string): object => {
+      let epoch = epochs.get(sessionID);
+      if (epoch === undefined) {
+        epoch = {};
+        epochs.set(sessionID, epoch);
+      }
+      return epoch;
+    };
+    const isCurrent = (sessionID: string, epoch: object) => !disposed && epochs.get(sessionID) === epoch;
+
     const cancelResume = (sessionID: string) => {
       const previous = resumeTimers.get(sessionID);
       if (previous) {
@@ -169,10 +189,18 @@ export default {
       }
     };
 
-    const scheduleResume = (sessionID: string, delay: number) => {
+    // Deleting the entry (rather than bumping a counter) keeps the map from
+    // growing with deleted sessions; the next handler gets a fresh object.
+    const invalidate = (sessionID: string) => {
+      epochs.delete(sessionID);
+      cancelResume(sessionID);
+    };
+
+    const scheduleResume = (sessionID: string, delay: number, epoch: object) => {
       cancelResume(sessionID);
       const timer = setTimeout(() => {
         resumeTimers.delete(sessionID);
+        if (!isCurrent(sessionID, epoch)) return;
         void context.session.prompt({ sessionID, text: "", resume: true }).catch(() => {
           // A deleted or otherwise unavailable session must not keep retrying.
         });
@@ -199,18 +227,26 @@ export default {
     };
 
     // Put the session back on its own model, unless someone picked another
-    // model since this plugin switched it.
+    // model since this plugin switched it. Only unloading stops it: a second
+    // prompt arriving meanwhile still wants the session's own model, and the
+    // streak this restore was started from is already gone for that prompt.
     const restoreModel = async (sessionID: string, streak: Streak) => {
       if (streak.selected === undefined || streak.original === undefined) return;
       if (sameModel(streak.selected, streak.original)) return;
       const current = await currentModel(sessionID);
+      if (disposed) return;
       if (current !== undefined && !sameModel(current, streak.selected)) return;
       await switchModel(sessionID, streak.original);
     };
 
     // `failed` just failed with a retryable error: select the model for the
-    // next try and say when it is due.
-    const decide = async (sessionID: string, failed: ModelRef | undefined): Promise<RetryEvent["decision"]> => {
+    // next try and say when it is due. Undefined when the session's work was
+    // cancelled while switching, so the caller must not act on it.
+    const decide = async (
+      sessionID: string,
+      failed: ModelRef | undefined,
+      epoch: object,
+    ): Promise<RetryEvent["decision"] | undefined> => {
       let streak = streaks.get(sessionID);
       let position = streak?.chain.findIndex((model) => sameModel(model, failed)) ?? -1;
       if (!streak || (failed !== undefined && position < 0)) {
@@ -224,6 +260,7 @@ export default {
       let next: ModelRef | undefined = streak.chain[position + 1];
       let delay = SWITCH_DELAY_MS;
       if (next !== undefined && !(await switchModel(sessionID, next))) next = undefined;
+      if (!isCurrent(sessionID, epoch)) return undefined;
       if (next === undefined) {
         // Every model in the chain failed on this pass (or switching is not possible).
         if (mode === "stop" && streak.chain.length > 1) return { retry: false };
@@ -232,6 +269,7 @@ export default {
         const first = streak.chain[0];
         if (mode !== "retry-last" && first !== undefined && !sameModel(first, failed)) {
           if (await switchModel(sessionID, first)) next = first;
+          if (!isCurrent(sessionID, epoch)) return undefined;
         }
       }
       if (next !== undefined) streak.selected = next;
@@ -240,10 +278,10 @@ export default {
 
     const promptRegistration = await context.session.hook("prompt", async (event) => {
       // A real user prompt starts a fresh backoff sequence on the session's own
-      // model. The empty prompt used to resume a failed turn must preserve the
-      // streak.
+      // model and cancels everything still pending for the old one. The empty
+      // prompt used to resume a failed turn must preserve the streak and epoch.
       if (event.prompt.text.trim().length === 0) return;
-      cancelResume(event.sessionID);
+      invalidate(event.sessionID);
       const streak = streaks.get(event.sessionID);
       streaks.delete(event.sessionID);
       if (streak) await restoreModel(event.sessionID, streak);
@@ -252,7 +290,9 @@ export default {
     const retryRegistration = await context.session.hook("retry", async (event) => {
       if (!isRetryableError(event.error) || !handles(event.model)) return;
       cancelResume(event.sessionID);
-      event.decision = await decide(event.sessionID, event.model);
+      const decision = await decide(event.sessionID, event.model, epochOf(event.sessionID));
+      // A turn whose fallback was cancelled meanwhile is not retried on its behalf.
+      event.decision = decision ?? { retry: false };
     });
 
     // OpenCode has its own ceiling on retries and fails the turn once it is
@@ -263,17 +303,24 @@ export default {
       const sessionID = event.data?.sessionID;
       if (typeof sessionID !== "string") return;
       if (event.type === "session.deleted") {
-        cancelResume(sessionID);
+        invalidate(sessionID);
         streaks.delete(sessionID);
+        return;
+      }
+      if (event.type === "session.execution.interrupted") {
+        // The streak stays so that the next real prompt restores the
+        // session's own model; only the pending work is cancelled.
+        invalidate(sessionID);
         return;
       }
       if (event.type !== "session.execution.failed") return;
       const streak = streaks.get(sessionID);
       if (!streak || !isRetryableError(event.data?.error)) return;
+      const epoch = epochOf(sessionID);
       const failed = (await currentModel(sessionID)) ?? streak.selected ?? streak.original;
-      if (!handles(failed)) return;
-      const decision = await decide(sessionID, failed);
-      if (decision.retry) scheduleResume(sessionID, decision.delay);
+      if (!isCurrent(sessionID, epoch) || !handles(failed)) return;
+      const decision = await decide(sessionID, failed, epoch);
+      if (decision?.retry && isCurrent(sessionID, epoch)) scheduleResume(sessionID, decision.delay, epoch);
     };
     const watch = async (events: NonNullable<V2Context["event"]>) => {
       while (!abort.signal.aborted) {
@@ -290,12 +337,16 @@ export default {
     if (context.event) void watch(context.event);
 
     return async () => {
+      // Everything is cancelled before the first await, so no handler that
+      // resumes while the registrations are disposed can start new work.
+      disposed = true;
       abort.abort();
-      await promptRegistration.dispose();
-      await retryRegistration.dispose();
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
       streaks.clear();
+      epochs.clear();
+      await promptRegistration.dispose();
+      await retryRegistration.dispose();
     };
   },
 };
