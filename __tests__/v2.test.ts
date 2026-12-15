@@ -575,5 +575,113 @@ describe("OpenCode v2 plugin", () => {
       expect(t.prompt).not.toHaveBeenCalled();
       await t.cleanup?.();
     });
+
+    // Cancellation (#43): Stop, a new prompt, deletion and unloading must also
+    // reach work that is already scheduled or suspended in an await, because
+    // clearing the timers present at that moment does not stop a handler that
+    // schedules a new one when it resumes.
+
+    /** Make the next call of `mock` wait until the returned release() runs. */
+    function holdNextCall(mock: any, result: () => unknown) {
+      let release: (() => void) | undefined;
+      mock.mockImplementationOnce(() => new Promise((resolve) => {
+        release = () => resolve(result());
+      }));
+      return () => release?.();
+    }
+
+    const rateLimited = { status: 429, message: "Rate limit exceeded" };
+
+    it("an interruption cancels a resume that is already scheduled", async () => {
+      vi.useFakeTimers();
+      const t = await setupFallback("cycle");
+      await t.fail(2);
+      t.events.push({ type: "session.execution.failed", data: { sessionID: "session-1", error: rateLimited } });
+      await vi.advanceTimersByTimeAsync(0);
+      t.events.push({ type: "session.execution.interrupted", data: { sessionID: "session-1" } });
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      expect(t.prompt).not.toHaveBeenCalled();
+      await t.cleanup?.();
+    });
+
+    it("an interruption in another session leaves this session's resume in place", async () => {
+      vi.useFakeTimers();
+      const t = await setupFallback("cycle");
+      await t.fail(2);
+      t.events.push({ type: "session.execution.failed", data: { sessionID: "session-1", error: rateLimited } });
+      await vi.advanceTimersByTimeAsync(0);
+      t.events.push({ type: "session.execution.interrupted", data: { sessionID: "session-2" } });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(t.prompt).toHaveBeenCalledWith({ sessionID: "session-1", text: "", resume: true });
+      await t.cleanup?.();
+    });
+
+    it("a new prompt stops a failure handler still waiting for the session's model", async () => {
+      vi.useFakeTimers();
+      const t = await setupFallback("cycle");
+      await t.fail(2); // GLM -> DeepSeek
+      const release = holdNextCall(t.get, () => ({ model: t.model() }));
+      t.events.push({ type: "session.execution.failed", data: { sessionID: "session-1", error: rateLimited } });
+      await vi.advanceTimersByTimeAsync(0);
+      await t.userPrompt("a different task"); // puts the session back on GLM
+      release();
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      expect(t.prompt).not.toHaveBeenCalled();
+      expect(t.switchModel).toHaveBeenCalledTimes(2);
+      expect(t.model()).toEqual(GLM);
+      await t.cleanup?.();
+    });
+
+    it("deleting the session stops a failure handler still waiting for the session's model", async () => {
+      vi.useFakeTimers();
+      const t = await setupFallback("cycle");
+      await t.fail(2);
+      const release = holdNextCall(t.get, () => ({ model: t.model() }));
+      t.events.push({ type: "session.execution.failed", data: { sessionID: "session-1", error: rateLimited } });
+      await vi.advanceTimersByTimeAsync(0);
+      t.events.push({ type: "session.deleted", data: { sessionID: "session-1" } });
+      await vi.advanceTimersByTimeAsync(0);
+      release();
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      expect(t.prompt).not.toHaveBeenCalled();
+      expect(t.switchModel).toHaveBeenCalledTimes(1);
+      await t.cleanup?.();
+    });
+
+    it("unloading stops a failure handler still waiting for the session's model", async () => {
+      vi.useFakeTimers();
+      const t = await setupFallback("cycle");
+      await t.fail(2);
+      const release = holdNextCall(t.get, () => ({ model: t.model() }));
+      t.events.push({ type: "session.execution.failed", data: { sessionID: "session-1", error: rateLimited } });
+      await vi.advanceTimersByTimeAsync(0);
+      await t.cleanup?.();
+      release();
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      expect(t.prompt).not.toHaveBeenCalled();
+      expect(t.switchModel).toHaveBeenCalledTimes(1);
+    });
+
+    it("a new prompt during the retry decision does not ask OpenCode to retry the old turn", async () => {
+      const t = await setupFallback("cycle");
+      const release = holdNextCall(t.switchModel, () => undefined);
+      const decision = t.fail(2); // suspended while switching GLM -> DeepSeek
+      await Promise.resolve();
+      await t.userPrompt("a different task");
+      release();
+      expect(await decision).toEqual({ retry: false });
+      await t.cleanup?.();
+    });
+
+    it("a fresh prompt after an interruption starts a new fallback sequence", async () => {
+      const t = await setupFallback("cycle");
+      await t.fail(2); // GLM -> DeepSeek
+      t.events.push({ type: "session.execution.interrupted", data: { sessionID: "session-1" } });
+      await new Promise((resolve) => setTimeout(resolve, 0)); // let the event handler run first
+      await t.userPrompt("try again"); // back on GLM
+      expect(await t.fail(2)).toEqual({ retry: true, delay: 1000 });
+      expect(t.model()).toEqual(DEEPSEEK);
+      await t.cleanup?.();
+    });
   });
 });
