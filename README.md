@@ -78,7 +78,10 @@ preserve the existing backoff sequence.
 OpenCode stops retrying a turn after its own retry limit even when the plugin
 asks for another try. When such a turn fails with a rate limit or transient
 upstream error, the plugin resumes it once the next try is due. A turn that was
-interrupted (by the user, or by a bot that gave up) is not resumed.
+interrupted (by the user, or by a bot that gave up) is not resumed: interrupting
+it, sending a new prompt, deleting the session or unloading the plugin cancels a
+resume that is already scheduled, as well as a model switch or resume the plugin
+was still deciding on.
 
 ```json
 {
