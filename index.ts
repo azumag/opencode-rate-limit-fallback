@@ -27,6 +27,11 @@ import { DiagnosticReporter } from "./src/diagnostics/Reporter.js";
 import { ConfigWatcher } from "./src/config/Watcher.js";
 import { ConfigReloader, type ComponentRefs } from "./src/main/ConfigReloader.js";
 
+// #45: rate limits and provider/server/network failures share the same fallback path.
+function isFallbackTrigger(classification: string | null): boolean {
+  return classification === 'rate-limit' || classification === 'provider-error';
+}
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -296,7 +301,7 @@ export const RateLimitFallback: Plugin = async ({ client, directory, worktree })
               if (classification !== 'ignored') {
                 observeErrorForPatternLearning(errorPatternRegistry, logger, error);
               }
-              if (classification === 'rate-limit') {
+              if (isFallbackTrigger(classification)) {
                 await abortSession(sessionID, "session.error");
               }
             }
@@ -309,7 +314,7 @@ export const RateLimitFallback: Plugin = async ({ client, directory, worktree })
               if (classification !== 'ignored') {
                 observeErrorForPatternLearning(errorPatternRegistry, logger, info.error, info.providerID);
               }
-              if (classification === 'rate-limit') {
+              if (isFallbackTrigger(classification)) {
                 await abortSession(info.sessionID, "message.updated");
               }
             }
@@ -324,7 +329,7 @@ export const RateLimitFallback: Plugin = async ({ client, directory, worktree })
               if (classification !== 'ignored') {
                 observeErrorForPatternLearning(errorPatternRegistry, logger, statusError);
               }
-              if (classification === 'rate-limit') {
+              if (isFallbackTrigger(classification)) {
                 await abortSession(props.sessionID, "session.status retry");
               }
             }
@@ -435,7 +440,7 @@ export const RateLimitFallback: Plugin = async ({ client, directory, worktree })
           if (classification !== 'ignored') {
             observeErrorForPatternLearning(errorPatternRegistry, logger, error, providerHint);
           }
-          if (classification === 'rate-limit') {
+          if (isFallbackTrigger(classification)) {
             await fallbackHandler.handleRateLimitFallback(sessionID, "", "");
           }
         }
@@ -458,7 +463,7 @@ export const RateLimitFallback: Plugin = async ({ client, directory, worktree })
           observeErrorForPatternLearning(errorPatternRegistry, logger, info.error, providerHint);
         }
 
-        if (info?.error && errorClassification === 'rate-limit') {
+        if (info?.error && isFallbackTrigger(errorClassification)) {
           await fallbackHandler.handleRateLimitFallback(info.sessionID, info.providerID || "", info.modelID || "");
         } else if (info?.status === "completed" && !info?.error && info?.id) {
           // Record fallback success
@@ -481,7 +486,7 @@ export const RateLimitFallback: Plugin = async ({ client, directory, worktree })
           if (classification !== 'ignored') {
             observeErrorForPatternLearning(errorPatternRegistry, logger, statusError, providerHint);
           }
-          if (classification === 'rate-limit') {
+          if (isFallbackTrigger(classification)) {
             // Try fallback on any attempt, handleRateLimitFallback will manage state
             await fallbackHandler.handleRateLimitFallback(props.sessionID, "", "");
           }

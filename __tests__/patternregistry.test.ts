@@ -775,3 +775,54 @@ describe('ErrorPatternRegistry', () => {
   });
 
 });
+
+describe('provider-error classification (#45)', () => {
+  let registry: ErrorPatternRegistry;
+  let logger: Logger;
+
+  beforeEach(() => {
+    logger = new Logger({ level: 'error' }, 'Test');
+    registry = new ErrorPatternRegistry(logger);
+  });
+
+  it('classifies structured 401/403 auth failures as provider-error', () => {
+    expect(registry.classifyError({ name: 'APIError', data: { statusCode: 401, message: 'invalid api key' } })).toBe('provider-error');
+    expect(registry.classifyError({ name: 'APIError', data: { statusCode: 403, message: 'forbidden' } })).toBe('provider-error');
+  });
+
+  it('classifies structured 5xx server errors as provider-error', () => {
+    for (const statusCode of [500, 502, 503, 504]) {
+      expect(registry.classifyError({ name: 'APIError', data: { statusCode, message: 'server error' } })).toBe('provider-error');
+    }
+  });
+
+  it('keeps 429 classified as rate-limit, not provider-error', () => {
+    expect(registry.classifyError({ name: 'APIError', data: { statusCode: 429, message: 'too many requests' } })).toBe('rate-limit');
+  });
+
+  it('does not classify unrelated 4xx as provider-error', () => {
+    expect(registry.classifyError({ name: 'APIError', data: { statusCode: 400, message: 'bad request' } })).toBe('other');
+    expect(registry.classifyError({ name: 'APIError', data: { statusCode: 404, message: 'model not found' } })).toBe('other');
+  });
+
+  it('classifies network failure codes as provider-error', () => {
+    expect(registry.classifyError({ name: 'TypeError', message: 'fetch failed', code: 'ECONNRESET' })).toBe('provider-error');
+    expect(registry.classifyError({ name: 'Error', message: 'request failed', code: 'ETIMEDOUT' })).toBe('provider-error');
+    expect(registry.classifyError({ name: 'Error', message: 'getaddrinfo ENOTFOUND api.example.com' })).toBe('provider-error');
+  });
+
+  it('classifies canonical reason phrases as provider-error', () => {
+    expect(registry.classifyError({ message: 'HTTP error: Internal Server Error' })).toBe('provider-error');
+    expect(registry.classifyError({ message: '502 Bad Gateway' })).toBe('provider-error');
+    expect(registry.classifyError({ message: '503 Service Unavailable' })).toBe('provider-error');
+    expect(registry.classifyError({ message: 'socket hang up' })).toBe('provider-error');
+  });
+
+  it('does not treat bare status-like numbers in unrelated text as provider-error', () => {
+    expect(registry.classifyError({ message: 'operation completed in 500ms with 503 items' })).toBe('other');
+  });
+
+  it('does not classify ordinary errors as provider-error', () => {
+    expect(registry.classifyError({ message: 'unexpected tool output shape' })).toBe('other');
+  });
+});
