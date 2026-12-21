@@ -16,7 +16,34 @@ import {
 import { isValidErrorPattern, isValidLearnedPattern } from '../config/patternValidation.js';
 import { PatternLearner } from './PatternLearner.js';
 
-export type ErrorClassification = 'rate-limit' | 'ignored' | 'other';
+export type ErrorClassification = 'rate-limit' | 'provider-error' | 'ignored' | 'other';
+
+// #45: auth (401/403) and server (5xx) statuses mean this provider cannot serve
+// the request at all, so the same fallback path applies as for rate limits.
+// 429 itself is covered by the rate-limit patterns above.
+const PROVIDER_ERROR_STATUS_CODES = new Set([401, 403, 500, 502, 503, 504]);
+
+// Transport-level failures: the request never reached a healthy provider, so
+// retrying the same model immediately would likely fail again.
+const NETWORK_ERROR_CODES = /econnreset|econnrefused|econnaborted|etimedout|enotfound|eai_again|epipe|ehostunreach|enetunreach|esocket/i;
+
+// Canonical reason phrases and transport failure wording. Bare status numbers
+// are deliberately not matched: "500ms" or a byte count in an unrelated error
+// must not trigger fallback.
+const PROVIDER_ERROR_PHRASES = [
+  'internal server error',
+  'bad gateway',
+  'service unavailable',
+  'gateway timeout',
+  'unauthorized',
+  'forbidden',
+  'fetch failed',
+  'socket hang up',
+  'network error',
+  'connection reset',
+  'connection refused',
+  'timed out',
+];
 
 const MIN_LEARNED_PATTERN_CONFIDENCE = 0.7;
 
@@ -352,6 +379,9 @@ export class ErrorPatternRegistry {
     const err = error as {
       name?: string;
       message?: string;
+      code?: string;
+      status?: number;
+      statusCode?: number;
       data?: {
         statusCode?: number;
         message?: string;
@@ -404,7 +434,33 @@ export class ErrorPatternRegistry {
       }
     }
 
+    // #45: auth failures, server errors, and transport failures are not rate
+    // limits, but they mean this provider cannot serve the request now — the
+    // same fallback path applies. Checked after the rate-limit patterns so a
+    // 429 or explicit quota message keeps its more specific classification.
+    if (this.isProviderErrorShape(err, allText)) {
+      return { classification: 'provider-error', pattern: null };
+    }
+
     return { classification: 'other', pattern: null };
+  }
+
+  private isProviderErrorShape(
+    err: { code?: string; status?: number; statusCode?: number; data?: { statusCode?: number } },
+    allText: string,
+  ): boolean {
+    const rawStatus = err.data?.statusCode ?? err.statusCode ?? err.status;
+    const status = typeof rawStatus === 'number' ? rawStatus : Number(rawStatus);
+    if (Number.isInteger(status) && PROVIDER_ERROR_STATUS_CODES.has(status)) {
+      return true;
+    }
+    if (typeof err.code === 'string' && NETWORK_ERROR_CODES.test(err.code)) {
+      return true;
+    }
+    if (NETWORK_ERROR_CODES.test(allText)) {
+      return true;
+    }
+    return PROVIDER_ERROR_PHRASES.some((phrase) => allText.includes(phrase));
   }
 
   /**

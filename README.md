@@ -7,6 +7,7 @@ OpenCode plugin that automatically switches to fallback models when rate limited
 ## Features
 
 - Detects rate limit errors (429, `rate_limit_error`, "usage limit", "quota exceeded", "high concurrency", etc.)
+- Detects provider auth failures (401/403), server errors (500/502/503/504), and network failures (timeouts, connection resets, DNS failures) and applies the same fallback path (#45)
 - Ignores known benign Anthropic billing notices so they do not trigger false-positive fallbacks
 - Automatically aborts the current request and retries with a fallback model
 - Preserves the active OpenCode agent (`build`, `plan`, or a custom agent) when retrying
